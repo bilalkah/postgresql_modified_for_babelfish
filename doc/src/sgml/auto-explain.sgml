@@ -32,6 +32,21 @@ LOAD 'auto_explain';
   that.
  </para>
 
+ <para>
+  The logged query text is the text the client sent, which can hold other
+  statements than the one whose plan is logged.  So that secrets do not reach
+  the log, <filename>auto_explain</filename> replaces these constants in the
+  query text with <literal>'*****'</literal>: the constant after the word
+  <literal>PASSWORD</literal> (for example in
+  <command>CREATE ROLE ... PASSWORD</command> or the <literal>password</literal>
+  option of <command>CREATE USER MAPPING</command>), and any string constant
+  that contains <literal>password</literal> or a URI with user information,
+  such as <literal>postgresql://user:secret@host</literal>.  If the query text
+  cannot be scanned, it is logged as <literal>*****</literal>.  Query parameter
+  values (see <varname>auto_explain.log_parameter_max_length</varname>) and
+  the plan itself are not masked.
+ </para>
+
  <sect2 id="auto-explain-configuration-parameters">
   <title>Configuration Parameters</title>
 

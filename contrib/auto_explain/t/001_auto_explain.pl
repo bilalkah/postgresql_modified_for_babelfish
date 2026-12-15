@@ -172,6 +172,140 @@ like(
 	qr/"Node Type": "Index Scan"[^}]*"Index Name": "pg_class_relname_nsp_index"/s,
 	"index scan logged, json mode");
 
+# Secrets in the query text are masked.  psql's "\;" sends several statements
+# as one message, so the logged SELECT's query text holds the other statements
+# too.  Each case: SQL, expected query text, the secret that must not appear.
+# Core statement logging (log_statement = all in test clusters, STATEMENT
+# lines of errors) is not auto_explain's and would show the secrets; turn it
+# off so that the checks see only what auto_explain logs.
+my %no_core_log = (log_statement => 'none', log_min_error_statement => 'panic');
+$node->safe_psql(
+	"postgres", q{
+CREATE ROLE regress_pw_role;
+CREATE TABLE regress_accounts (name text, password text);
+CREATE FOREIGN DATA WRAPPER regress_fdw;
+CREATE SERVER regress_srv FOREIGN DATA WRAPPER regress_fdw;
+});
+
+my @secret_cases = (
+	[
+		q{ALTER ROLE regress_pw_role ENCRYPTED PASSWORD 'pw01' VALID UNTIL 'infinity'\; SELECT 1;},
+		q{ALTER ROLE regress_pw_role ENCRYPTED PASSWORD '*****' VALID UNTIL 'infinity'; SELECT 1;},
+		'pw01'
+	],
+	[
+		q{alter role regress_pw_role password /* note */ $q$pw02$q$\; SELECT 1;},
+		q{alter role regress_pw_role password /* note */ '*****'; SELECT 1;},
+		'pw02'
+	],
+	[
+		q{ALTER ROLE regress_pw_role PASSWORD E'pw\'03'\; SELECT 1;},
+		q{ALTER ROLE regress_pw_role PASSWORD '*****'; SELECT 1;},
+		q{pw\'03}
+	],
+	[
+		q{ALTER ROLE regress_pw_role PASSWORD U&'pw\0030\0034'\; SELECT 1;},
+		q{ALTER ROLE regress_pw_role PASSWORD '*****'; SELECT 1;},
+		q{pw\0030}
+	],
+	[
+		q{CREATE USER MAPPING FOR regress_pw_role SERVER regress_srv OPTIONS (user 'u05', password 'pw05')\; SELECT 1;},
+		q{CREATE USER MAPPING FOR regress_pw_role SERVER regress_srv OPTIONS (user 'u05', password '*****'); SELECT 1;},
+		'pw05'
+	],
+	[
+		q{UPDATE regress_accounts SET password = N'pw06' WHERE name = 'bob';},
+		q{UPDATE regress_accounts SET password = N'*****' WHERE name = 'bob';},
+		'pw06'
+	],
+	[
+		q{SELECT 'host=db1 password=pw07 dbname=app' AS conninfo, 'postgresql://app:pw08@db2/app' AS uri;},
+		q{SELECT '*****' AS conninfo, '*****' AS uri;},
+		'pw0'
+	],
+	[
+		q{DO $$BEGIN EXECUTE 'ALTER ROLE regress_pw_role PASSWORD ''pw09'''; END$$\; SELECT 1;},
+		q{DO '*****'; SELECT 1;},
+		'pw09'
+	],
+	# The word appears but holds nothing to mask: the text is unchanged.
+	[
+		q{SELECT count(*) FROM pg_authid WHERE rolpassword IS NULL AND 'https://example.com/a@b' <> '';},
+		q{SELECT count(*) FROM pg_authid WHERE rolpassword IS NULL AND 'https://example.com/a@b' <> '';},
+		'*****'
+	]);
+
+foreach my $case (@secret_cases)
+{
+	my ($sql, $expected, $secret) = @$case;
+
+	$log_contents = query_log($node, $sql, \%no_core_log);
+	like($log_contents, qr/Query Text: \Q$expected\E\n/,
+		"query text masked, text mode: $sql");
+	unlike($log_contents, qr/\Q$secret\E/,
+		"secret not in log, text mode: $sql");
+}
+
+$log_contents = query_log(
+	$node,
+	q{ALTER ROLE regress_pw_role PASSWORD 'pw10'\; SELECT 1;},
+	{ %no_core_log, "auto_explain.log_format" => "json" });
+
+like(
+	$log_contents,
+	qr/"Query Text": "ALTER ROLE regress_pw_role PASSWORD '\*\*\*\*\*'; SELECT 1;"/,
+	"query text masked, json mode");
+unlike($log_contents, qr/pw10/, "secret not in log, json mode");
+
+# The message is canceled after the role statement: the role is never
+# changed, but the plan of "SELECT 1" was logged before the cancel.
+{
+	local $ENV{PGOPTIONS} = "-c statement_timeout=100ms "
+	  . join(" ", map { "-c $_=$no_core_log{$_}" } keys %no_core_log);
+	my $offset = -s $node->logfile();
+	my ($ret, $stdout, $stderr) = $node->psql("postgres",
+		q{SELECT 1 AS a\; ALTER ROLE regress_pw_role PASSWORD 'pw11'\; SELECT pg_sleep(10);}
+	);
+	$log_contents = slurp_file($node->logfile(), $offset);
+
+	like($stderr, qr/canceling statement due to statement timeout/,
+		"message canceled");
+	like(
+		$log_contents,
+		qr/Query Text: SELECT 1 AS a; ALTER ROLE regress_pw_role PASSWORD '\*\*\*\*\*'; SELECT pg_sleep\(10\);/,
+		"query text masked in a canceled message");
+	unlike($log_contents, qr/pw11/, "secret not in log, canceled message");
+}
+
+# If the lexer rejects the text, the whole text is hidden and the query still
+# succeeds.  Here the text is parsed with standard_conforming_strings off, but
+# the SET in the same message turns it on before the SELECT is logged.
+{
+	local $ENV{PGOPTIONS} =
+	  join(" ", map { "-c $_=$no_core_log{$_}" } keys %no_core_log);
+	my $offset = -s $node->logfile();
+	my $output = $node->safe_psql(
+		"postgres", q{
+SET standard_conforming_strings = off;
+SET standard_conforming_strings = on\; SELECT 'pw12\'' AS password;
+});
+	$log_contents = slurp_file($node->logfile(), $offset);
+
+	is($output, "pw12'", "query succeeds when its text cannot be lexed");
+	like($log_contents, qr/Query Text: \*\*\*\*\*\n/,
+		"query text hidden when it cannot be lexed");
+	unlike($log_contents, qr/pw12/, "secret not in log, text not lexed");
+}
+
+$node->safe_psql(
+	"postgres", q{
+DROP USER MAPPING FOR regress_pw_role SERVER regress_srv;
+DROP SERVER regress_srv;
+DROP FOREIGN DATA WRAPPER regress_fdw;
+DROP TABLE regress_accounts;
+DROP ROLE regress_pw_role;
+});
+
 # Check that PGC_SUSET parameters can be set by non-superuser if granted,
 # otherwise not
 
